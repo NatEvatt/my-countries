@@ -4,6 +4,7 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Countries we've been to</title>
+    <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.css" />
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -26,6 +27,7 @@
     <div class="map-actions">
       <button class="chip-button" id="zoom-us" type="button">US</button>
       <button class="chip-button" id="zoom-world" type="button">World</button>
+      <button class="chip-button is-active" id="cache-toggle" type="button" aria-pressed="true">Caches</button>
       <button class="chip-button" id="edit-open" type="button">Edit list</button>
       <button
         class="chip-button"
@@ -47,8 +49,13 @@
     </aside>
 
     <footer class="footer">
-      World map by
-      <a href="https://simplemaps.com/resources/svg-world">Simplemaps</a>.
+      <a href="https://openfreemap.org/">OpenFreeMap</a>
+      ©
+      <a href="https://openmaptiles.org/">OpenMapTiles</a>
+      Data from
+      <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>.
+      Boundaries from
+      <a href="https://www.naturalearthdata.com/">Natural Earth</a>.
     </footer>
 
     <section class="edit-view" id="edit-view" hidden aria-labelledby="edit-heading">
@@ -92,6 +99,7 @@
       </div>
     </section>
 
+    <script src="https://unpkg.com/maplibre-gl@5.24.2/dist/maplibre-gl.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

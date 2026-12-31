@@ -1,6 +1,8 @@
-const MAP_URL = "maps/world.svg";
+const PLACES_URL = "maps/places.geojson";
 const PROFILES_URL = "data/profiles.json";
 const SAVE_URL = "/api/profiles";
+const GEOCACHE_URL = "/api/geocaches";
+const CACHE_LAYER_KEY = "geocache-layer";
 const STORAGE_KEY = "visited-profiles";
 const ACTIVE_PROFILE_KEY = "active-profile";
 const PROFILE_NAMES = ["Dad", "Mum", "Ozzie", "Margot", "Theo"];
@@ -14,9 +16,15 @@ const PROFILE_COLORS = {
   Margot: "#7a4ec2",
   Theo: "#2b6cb0",
 };
-const WORLD_VIEW = { x: 0, y: 0, w: 2000, h: 857 };
-const MIN_VIEW_WIDTH = 36;
-const DRAG_THRESHOLD = 5;
+const MAP_STYLE = "https://tiles.openfreemap.org/styles/liberty";
+const WORLD_BOUNDS = [
+  [-170, -56],
+  [190, 80],
+];
+const US_BOUNDS = [
+  [-125.5, 24.2],
+  [-66.4, 49.6],
+];
 
 const mapEl = document.getElementById("map");
 const tooltipEl = document.getElementById("tooltip");
@@ -40,18 +48,23 @@ const listHintEl = document.getElementById("list-hint");
 const legendEl = document.getElementById("legend");
 const zoomUsEl = document.getElementById("zoom-us");
 const zoomWorldEl = document.getElementById("zoom-world");
+const cacheToggleEl = document.getElementById("cache-toggle");
 const filterButtons = [...document.querySelectorAll(".filter-button")];
 
 const namesByCode = new Map();
+const featuresByCode = new Map();
 const profiles = Object.fromEntries(PROFILE_NAMES.map((name) => [name, new Set()]));
 let activeProfile = "Dad";
 let combinedView = false;
 let activeFilter = "all";
 let canSaveToFile = false;
-let svgEl = null;
-let viewBox = { ...WORLD_VIEW };
-let dragState = null;
-let suppressClick = false;
+let geocaches = [];
+let cacheLayerVisible = localStorage.getItem(CACHE_LAYER_KEY) !== "hidden";
+let places = null;
+let map = null;
+let hoveredCode = null;
+let activeCode = null;
+let mapReady = false;
 
 const UK_NATION_CODES = ["ENG", "SCT", "WLS", "NIR"];
 
@@ -79,10 +92,6 @@ function isStateCode(code) {
   return /^US[A-Z]{2}$/.test(code);
 }
 
-function usStateCodes() {
-  return [...namesByCode.keys()].filter(isStateCode);
-}
-
 function hasStateDetail(set) {
   return [...set].some(isStateCode);
 }
@@ -105,19 +114,12 @@ function visibleVisitedCodes() {
   return [...new Set(PROFILE_NAMES.flatMap((name) => [...profiles[name]]))];
 }
 
-function countryPaths(code) {
-  if (code === "US") {
-    return [...mapEl.querySelectorAll("path.us-outline")];
-  }
-  return [...mapEl.querySelectorAll(`path[data-code="${code}"]:not(.us-outline)`)];
-}
-
 function catalog() {
-  const places = [...namesByCode.entries()].map(([code, name]) => ({ code, name }));
-  if (!places.some((place) => place.code === "US")) {
-    places.push({ code: "US", name: "United States" });
+  const placesList = [...namesByCode.entries()].map(([code, name]) => ({ code, name }));
+  if (!placesList.some((place) => place.code === "US")) {
+    placesList.push({ code: "US", name: "United States" });
   }
-  return places.sort((a, b) => a.name.localeCompare(b.name));
+  return placesList.sort((a, b) => a.name.localeCompare(b.name));
 }
 
 function hexToRgb(hex) {
@@ -171,19 +173,43 @@ function tooltipText(code, name) {
   return visitors.length ? `${name} — ${visitors.join(", ")}` : name;
 }
 
+function setFeatureFlag(code, key, value) {
+  if (!mapReady || !code || !map.getSource("places")) {
+    return;
+  }
+  map.setFeatureState({ source: "places", id: code }, { [key]: value });
+}
+
 function setHovered(code, hovered) {
-  countryPaths(code).forEach((path) => path.classList.toggle("is-hovered", hovered));
+  if (!hovered || !code) {
+    if (hoveredCode && (!code || hoveredCode === code)) {
+      setFeatureFlag(hoveredCode, "hover", false);
+      hoveredCode = null;
+    }
+    mapEl.classList.toggle("is-place-hover", Boolean(hoveredCode));
+    return;
+  }
+
+  if (hoveredCode && hoveredCode !== code) {
+    setFeatureFlag(hoveredCode, "hover", false);
+  }
+  hoveredCode = code;
+  setFeatureFlag(code, "hover", true);
+  mapEl.classList.add("is-place-hover");
 }
 
 function setActive(code) {
-  mapEl.querySelectorAll("path.is-active").forEach((path) => path.classList.remove("is-active"));
+  if (activeCode) {
+    setFeatureFlag(activeCode, "active", false);
+  }
   listEl.querySelectorAll("button.is-active").forEach((button) => button.classList.remove("is-active"));
+  activeCode = code || null;
 
   if (!code) {
     return;
   }
 
-  countryPaths(code).forEach((path) => path.classList.add("is-active"));
+  setFeatureFlag(code, "active", true);
   const button = listEl.querySelector(`button[data-code="${code}"]`);
   if (button) {
     button.classList.add("is-active");
@@ -193,10 +219,13 @@ function setActive(code) {
 
 function showTooltip(text, event) {
   const frame = mapEl.parentElement.getBoundingClientRect();
+  const point = event.point || event;
+  const clientX = event.originalEvent ? event.originalEvent.clientX : point.x;
+  const clientY = event.originalEvent ? event.originalEvent.clientY : point.y;
   tooltipEl.hidden = false;
   tooltipEl.textContent = text;
-  tooltipEl.style.left = `${event.clientX - frame.left}px`;
-  tooltipEl.style.top = `${event.clientY - frame.top}px`;
+  tooltipEl.style.left = `${clientX - frame.left}px`;
+  tooltipEl.style.top = `${clientY - frame.top}px`;
 }
 
 function hideTooltip() {
@@ -343,6 +372,9 @@ function renderLegend() {
     ? PROFILE_NAMES.map((name) => ({ label: name, color: PROFILE_COLORS[name] }))
     : [{ label: "Visited", color: PROFILE_COLORS[activeProfile] }];
   items.push({ label: "Not visited", color: LAND_COLOR });
+  if (geocaches.length > 0) {
+    items.push({ label: `${geocaches.length} geocache finds`, color: "#1d2430" });
+  }
 
   legendEl.replaceChildren(
     ...items.map(({ label, color }) => {
@@ -412,9 +444,7 @@ function renderList() {
       button.addEventListener("click", () => {
         setActive(code);
         setHovered(code, true);
-        if (code === "US" || isStateCode(code)) {
-          framePlace(code);
-        }
+        framePlace(code);
       });
       button.addEventListener("mouseenter", () => setHovered(code, true));
       button.addEventListener("mouseleave", () => setHovered(code, false));
@@ -424,72 +454,50 @@ function renderList() {
   );
 }
 
-function bindMapInteractions() {
-  mapEl.querySelectorAll("path[data-code]:not(.us-outline)").forEach((path) => {
-    const code = path.dataset.code;
-    const name = path.dataset.name || code;
-    namesByCode.set(code, name);
-
-    path.setAttribute("tabindex", "0");
-    path.setAttribute("role", "img");
-    path.setAttribute("aria-label", name);
-
-    path.addEventListener("pointerenter", (event) => {
-      setHovered(code, true);
-      showTooltip(tooltipText(code, name), event);
-    });
-    path.addEventListener("pointermove", (event) => showTooltip(tooltipText(code, name), event));
-    path.addEventListener("pointerleave", () => {
-      setHovered(code, false);
-      hideTooltip();
-    });
-    path.addEventListener("focus", () => setHovered(code, true));
-    path.addEventListener("blur", () => setHovered(code, false));
-    path.addEventListener("click", () => {
-      if (suppressClick) {
-        return;
-      }
-      setActive(code);
-    });
-  });
-  namesByCode.set("US", "United States");
-}
-
-function applyPathColors() {
-  mapEl.querySelectorAll("path[data-code]").forEach((path) => {
-    const rgb = countryFillRgb(path.dataset.code);
-    path.style.setProperty("--fill", rgbToHex(rgb));
-    path.style.setProperty("--hover-fill", rgbToHex(darken(rgb, 0.18)));
-    if (path.classList.contains("us-outline")) {
-      path.style.setProperty("--us-stroke", rgbToHex(rgb));
-    }
-  });
-}
-
-function markVisited(code) {
-  countryPaths(code).forEach((path) => path.classList.add("is-visited"));
+function paintedPlaces() {
+  return {
+    type: "FeatureCollection",
+    features: places.features.map((feature) => {
+      const code = feature.properties.code;
+      const rgb = countryFillRgb(code);
+      const visited =
+        feature.properties.kind === "outline"
+          ? combinedView
+            ? PROFILE_NAMES.some((name) => placeVisited(profiles[name], "US"))
+            : placeVisited(visitedCodes(), "US")
+          : visibleVisitedCodes().includes(code) ||
+            (!combinedView && placeVisited(visitedCodes(), code)) ||
+            (combinedView && visitorsOf(code).length > 0);
+      return {
+        ...feature,
+        id: code,
+        properties: {
+          ...feature.properties,
+          fill: rgbToHex(rgb),
+          hoverFill: rgbToHex(darken(rgb, 0.18)),
+          visited,
+        },
+      };
+    }),
+  };
 }
 
 function applyVisited() {
-  mapEl.querySelectorAll("path.is-visited").forEach((path) => path.classList.remove("is-visited"));
-  applyPathColors();
-
   const missing = [];
   visibleVisitedCodes().forEach((code) => {
-    const paths = countryPaths(code);
-    if (paths.length === 0) {
+    if (!featuresByCode.has(code)) {
       missing.push(code);
-      return;
     }
-    markVisited(code);
   });
 
-  if (combinedView) {
-    if (PROFILE_NAMES.some((name) => placeVisited(profiles[name], "US"))) {
-      markVisited("US");
+  if (mapReady && map.getSource("places")) {
+    map.getSource("places").setData(paintedPlaces());
+    if (hoveredCode) {
+      setFeatureFlag(hoveredCode, "hover", true);
     }
-  } else if (placeVisited(visitedCodes(), "US")) {
-    markVisited("US");
+    if (activeCode) {
+      setFeatureFlag(activeCode, "active", true);
+    }
   }
 
   const prefix = visitCountText(visibleVisitedCodes(), missing, combinedView);
@@ -595,6 +603,8 @@ function setEditMode(enabled) {
   if (enabled) {
     renderEditor();
     searchEl.focus();
+  } else if (map) {
+    map.resize();
   }
 }
 
@@ -606,117 +616,148 @@ function refreshViews() {
   }
 }
 
-function applyViewBox() {
-  if (!svgEl) {
+function cacheCollection() {
+  return {
+    type: "FeatureCollection",
+    features: geocaches.map((cache) => ({
+      type: "Feature",
+      properties: {
+        code: cache.code,
+        name: cache.name,
+      },
+      geometry: {
+        type: "Point",
+        coordinates: [cache.lon, cache.lat],
+      },
+    })),
+  };
+}
+
+function setCacheLayerVisible(visible) {
+  cacheLayerVisible = visible;
+  localStorage.setItem(CACHE_LAYER_KEY, visible ? "shown" : "hidden");
+  cacheToggleEl.classList.toggle("is-active", visible);
+  cacheToggleEl.setAttribute("aria-pressed", String(visible));
+  cacheToggleEl.textContent = geocaches.length > 0 ? `Caches (${geocaches.length})` : "Caches";
+  if (mapReady && map.getLayer("caches")) {
+    map.setLayoutProperty("caches", "visibility", visible ? "visible" : "none");
+  }
+}
+
+function drawGeocaches() {
+  if (!mapReady) {
     return;
   }
-  svgEl.setAttribute("viewBox", `${viewBox.x} ${viewBox.y} ${viewBox.w} ${viewBox.h}`);
+  const data = cacheCollection();
+  if (map.getSource("caches")) {
+    map.getSource("caches").setData(data);
+  } else {
+    map.addSource("caches", { type: "geojson", data });
+    map.addLayer({
+      id: "caches",
+      type: "circle",
+      source: "caches",
+      paint: {
+        "circle-color": "#1d2430",
+        "circle-stroke-color": "#fffaf2",
+        "circle-stroke-width": 1.2,
+        "circle-radius": ["interpolate", ["linear"], ["zoom"], 1, 3, 6, 4.5, 12, 6, 16, 7],
+      },
+    });
+  }
+  setCacheLayerVisible(cacheLayerVisible);
 }
 
-function clamp(value, min, max) {
-  return Math.min(max, Math.max(min, value));
+async function loadGeocaches() {
+  try {
+    const response = await fetch(GEOCACHE_URL, { cache: "no-store" });
+    if (!response.ok) {
+      throw new Error("Could not load geocache finds.");
+    }
+    const payload = await response.json();
+    geocaches = Array.isArray(payload.caches) ? payload.caches : [];
+    drawGeocaches();
+    renderLegend();
+  } catch (error) {
+    geocaches = [];
+    setCacheLayerVisible(cacheLayerVisible);
+  }
 }
 
-function clampView() {
-  viewBox.w = clamp(viewBox.w, MIN_VIEW_WIDTH, WORLD_VIEW.w);
-  viewBox.h = viewBox.w * (WORLD_VIEW.h / WORLD_VIEW.w);
-  const padX = viewBox.w * 0.35;
-  const padY = viewBox.h * 0.35;
-  viewBox.x = clamp(viewBox.x, -padX, WORLD_VIEW.w - viewBox.w + padX);
-  viewBox.y = clamp(viewBox.y, -padY, WORLD_VIEW.h - viewBox.h + padY);
+function collectCoordinates(geometry, points = []) {
+  if (!geometry) {
+    return points;
+  }
+  if (geometry.type === "Point") {
+    points.push(geometry.coordinates);
+    return points;
+  }
+  if (geometry.type === "MultiPoint" || geometry.type === "LineString") {
+    geometry.coordinates.forEach((coord) => points.push(coord));
+    return points;
+  }
+  if (geometry.type === "MultiLineString" || geometry.type === "Polygon") {
+    geometry.coordinates.forEach((ring) => ring.forEach((coord) => points.push(coord)));
+    return points;
+  }
+  if (geometry.type === "MultiPolygon") {
+    geometry.coordinates.forEach((polygon) => {
+      polygon.forEach((ring) => ring.forEach((coord) => points.push(coord)));
+    });
+  }
+  return points;
 }
 
-function svgMetrics() {
-  const rect = svgEl.getBoundingClientRect();
-  const scale = Math.min(rect.width / viewBox.w, rect.height / viewBox.h);
-  const drawnW = viewBox.w * scale;
-  const drawnH = viewBox.h * scale;
-  return {
-    rect,
-    scale,
-    offsetX: rect.left + (rect.width - drawnW) / 2,
-    offsetY: rect.top + (rect.height - drawnH) / 2,
-  };
-}
-
-function clientToSvg(clientX, clientY) {
-  const { scale, offsetX, offsetY } = svgMetrics();
-  return {
-    x: viewBox.x + (clientX - offsetX) / scale,
-    y: viewBox.y + (clientY - offsetY) / scale,
-  };
-}
-
-function zoomAt(clientX, clientY, factor) {
-  const point = clientToSvg(clientX, clientY);
-  const nextW = clamp(viewBox.w * factor, MIN_VIEW_WIDTH, WORLD_VIEW.w);
-  const nextH = nextW * (WORLD_VIEW.h / WORLD_VIEW.w);
-  const rx = (point.x - viewBox.x) / viewBox.w;
-  const ry = (point.y - viewBox.y) / viewBox.h;
-  viewBox = {
-    w: nextW,
-    h: nextH,
-    x: point.x - rx * nextW,
-    y: point.y - ry * nextH,
-  };
-  clampView();
-  applyViewBox();
-}
-
-function pathBounds(paths) {
-  if (!svgEl || paths.length === 0) {
+function geometryBounds(geometry) {
+  const points = collectCoordinates(geometry);
+  if (points.length === 0) {
     return null;
   }
-  const boxes = paths.map((path) => path.getBBox());
-  return {
-    minX: Math.min(...boxes.map((box) => box.x)),
-    minY: Math.min(...boxes.map((box) => box.y)),
-    maxX: Math.max(...boxes.map((box) => box.x + box.width)),
-    maxY: Math.max(...boxes.map((box) => box.y + box.height)),
-  };
+
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  points.forEach(([lon, lat]) => {
+    minLon = Math.min(minLon, lon);
+    maxLon = Math.max(maxLon, lon);
+    minLat = Math.min(minLat, lat);
+    maxLat = Math.max(maxLat, lat);
+  });
+
+  if (maxLon - minLon > 180) {
+    minLon = Infinity;
+    maxLon = -Infinity;
+    points.forEach(([lon, lat]) => {
+      const shifted = lon < 0 ? lon + 360 : lon;
+      minLon = Math.min(minLon, shifted);
+      maxLon = Math.max(maxLon, shifted);
+    });
+  }
+
+  return [
+    [minLon, minLat],
+    [maxLon, maxLat],
+  ];
 }
 
-function frameBounds(bounds, padRatio = 0.1) {
-  if (!bounds) {
+function mapPadding() {
+  return { top: 36, right: 36, bottom: 48, left: 36 };
+}
+
+function fitBounds(bounds, duration = 700) {
+  if (!map || !bounds) {
     return;
   }
-  let minX = bounds.minX;
-  let minY = bounds.minY;
-  let maxX = bounds.maxX;
-  let maxY = bounds.maxY;
-  const padX = Math.max(8, (maxX - minX) * padRatio);
-  const padY = Math.max(8, (maxY - minY) * padRatio);
-  minX -= padX;
-  maxX += padX;
-  minY -= padY;
-  maxY += padY;
-
-  const aspect = WORLD_VIEW.w / WORLD_VIEW.h;
-  let width = maxX - minX;
-  let height = maxY - minY;
-  if (width / height > aspect) {
-    const nextHeight = width / aspect;
-    minY -= (nextHeight - height) / 2;
-    height = nextHeight;
-  } else {
-    const nextWidth = height * aspect;
-    minX -= (nextWidth - width) / 2;
-    width = nextWidth;
-  }
-
-  viewBox = { x: minX, y: minY, w: width, h: height };
-  clampView();
-  applyViewBox();
-}
-
-function contiguousStatePaths() {
-  return usStateCodes()
-    .filter((code) => code !== "USAK" && code !== "USHI")
-    .flatMap((code) => countryPaths(code));
+  map.fitBounds(bounds, {
+    padding: mapPadding(),
+    duration,
+    maxZoom: 12,
+  });
 }
 
 function frameUs() {
-  frameBounds(pathBounds(contiguousStatePaths()), 0.12);
+  fitBounds(US_BOUNDS);
 }
 
 function framePlace(code) {
@@ -724,112 +765,226 @@ function framePlace(code) {
     frameUs();
     return;
   }
-  frameBounds(pathBounds(countryPaths(code)), 1.4);
+  const feature = featuresByCode.get(code);
+  if (!feature) {
+    return;
+  }
+  fitBounds(geometryBounds(feature.geometry));
 }
 
 function resetWorldView() {
-  viewBox = { ...WORLD_VIEW };
-  applyViewBox();
+  fitBounds(WORLD_BOUNDS);
 }
 
-function bindPanZoom() {
-  const stage = mapEl.parentElement;
+function firstSymbolLayerId() {
+  const layers = map.getStyle().layers || [];
+  const symbol = layers.find((layer) => layer.type === "symbol");
+  return symbol ? symbol.id : undefined;
+}
 
-  stage.addEventListener(
-    "wheel",
-    (event) => {
-      event.preventDefault();
-      const factor = event.deltaY > 0 ? 1.12 : 1 / 1.12;
-      zoomAt(event.clientX, event.clientY, factor);
+function addPlaceLayers() {
+  const beforeId = firstSymbolLayerId();
+  map.addSource("places", {
+    type: "geojson",
+    data: paintedPlaces(),
+    promoteId: "code",
+  });
+
+  map.addLayer(
+    {
+      id: "places-hit",
+      type: "fill",
+      source: "places",
+      filter: ["!=", ["get", "kind"], "outline"],
+      paint: {
+        "fill-color": "#000000",
+        "fill-opacity": 0,
+      },
     },
-    { passive: false }
+    beforeId
   );
 
-  stage.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0 || event.target.closest("button")) {
+  map.addLayer(
+    {
+      id: "places-fill",
+      type: "fill",
+      source: "places",
+      filter: [
+        "all",
+        ["!=", ["get", "kind"], "outline"],
+        ["==", ["get", "visited"], true],
+      ],
+      paint: {
+        "fill-color": [
+          "case",
+          [
+            "any",
+            ["boolean", ["feature-state", "hover"], false],
+            ["boolean", ["feature-state", "active"], false],
+          ],
+          ["get", "hoverFill"],
+          ["get", "fill"],
+        ],
+        "fill-opacity": ["interpolate", ["linear"], ["zoom"], 1, 0.62, 7, 0.48, 12, 0.32, 16, 0.22],
+      },
+    },
+    beforeId
+  );
+
+  map.addLayer(
+    {
+      id: "places-line",
+      type: "line",
+      source: "places",
+      filter: ["!=", ["get", "kind"], "outline"],
+      paint: {
+        "line-color": [
+          "case",
+          [
+            "any",
+            ["boolean", ["feature-state", "hover"], false],
+            ["boolean", ["feature-state", "active"], false],
+            ["==", ["get", "visited"], true],
+          ],
+          ["coalesce", ["get", "hoverFill"], "#1d2430"],
+          "rgba(70, 78, 88, 0.35)",
+        ],
+        "line-width": ["interpolate", ["linear"], ["zoom"], 1, 0.6, 6, 1, 10, 1.3],
+        "line-opacity": ["interpolate", ["linear"], ["zoom"], 1, 0.9, 8, 0.55, 12, 0.2],
+      },
+    },
+    beforeId
+  );
+
+  map.addLayer(
+    {
+      id: "us-outline",
+      type: "line",
+      source: "places",
+      filter: ["==", ["get", "code"], "US"],
+      paint: {
+        "line-color": [
+          "case",
+          [
+            "any",
+            ["boolean", ["feature-state", "hover"], false],
+            ["boolean", ["feature-state", "active"], false],
+            ["==", ["get", "visited"], true],
+          ],
+          ["get", "fill"],
+          "rgba(70, 78, 88, 0.45)",
+        ],
+        "line-width": [
+          "case",
+          ["==", ["get", "visited"], true],
+          2.2,
+          1.1,
+        ],
+      },
+    },
+    beforeId
+  );
+}
+
+function bindMapInteractions() {
+  map.on("mousemove", (event) => {
+    const cacheHits = cacheLayerVisible
+      ? map.queryRenderedFeatures(event.point, { layers: map.getLayer("caches") ? ["caches"] : [] })
+      : [];
+    if (cacheHits.length > 0) {
+      const cache = cacheHits[0].properties;
+      setHovered(null, false);
+      mapEl.classList.add("is-place-hover");
+      showTooltip(`${cache.name} (${cache.code})`, event);
       return;
     }
-    dragState = {
-      pointerId: event.pointerId,
-      startX: event.clientX,
-      startY: event.clientY,
-      originX: viewBox.x,
-      originY: viewBox.y,
-      moved: false,
-    };
-    stage.setPointerCapture(event.pointerId);
+
+    const placeHits = map.queryRenderedFeatures(event.point, { layers: ["places-hit"] });
+    if (placeHits.length === 0) {
+      setHovered(null, false);
+      hideTooltip();
+      return;
+    }
+
+    const feature = placeHits[0];
+    const code = feature.properties.code;
+    const name = feature.properties.name || code;
+    setHovered(code, true);
+    showTooltip(tooltipText(code, name), event);
   });
 
-  stage.addEventListener("pointermove", (event) => {
-    if (!dragState || event.pointerId !== dragState.pointerId) {
-      return;
-    }
-    const dx = event.clientX - dragState.startX;
-    const dy = event.clientY - dragState.startY;
-    if (!dragState.moved && Math.hypot(dx, dy) < DRAG_THRESHOLD) {
-      return;
-    }
-    dragState.moved = true;
-    suppressClick = true;
-    mapEl.classList.add("is-panning");
+  map.on("mouseleave", () => {
+    setHovered(null, false);
     hideTooltip();
-    const { scale } = svgMetrics();
-    viewBox.x = dragState.originX - dx / scale;
-    viewBox.y = dragState.originY - dy / scale;
-    clampView();
-    applyViewBox();
   });
 
-  const endDrag = (event) => {
-    if (!dragState || event.pointerId !== dragState.pointerId) {
+  map.on("click", (event) => {
+    const cacheHits = cacheLayerVisible
+      ? map.queryRenderedFeatures(event.point, { layers: map.getLayer("caches") ? ["caches"] : [] })
+      : [];
+    if (cacheHits.length > 0) {
       return;
     }
-    if (dragState.moved) {
-      suppressClick = true;
-      window.setTimeout(() => {
-        suppressClick = false;
-      }, 0);
+    const placeHits = map.queryRenderedFeatures(event.point, { layers: ["places-hit"] });
+    if (placeHits.length === 0) {
+      setActive(null);
+      return;
     }
-    dragState = null;
-    mapEl.classList.remove("is-panning");
-  };
+    setActive(placeHits[0].properties.code);
+  });
+}
 
-  stage.addEventListener("pointerup", endDrag);
-  stage.addEventListener("pointercancel", endDrag);
+function waitForMapLoad() {
+  return new Promise((resolve) => {
+    if (map.loaded()) {
+      resolve();
+      return;
+    }
+    map.once("load", resolve);
+  });
 }
 
 async function init() {
   try {
+    if (typeof maplibregl === "undefined") {
+      throw new Error("MapLibre could not be loaded.");
+    }
+
     canSaveToFile = await detectSaveApi();
-    const [svgResponse, profilesResponse] = await Promise.all([
-      fetch(MAP_URL, { cache: "no-store" }),
+    const [placesResponse, profilesResponse] = await Promise.all([
+      fetch(PLACES_URL, { cache: "no-store" }),
       fetch(canSaveToFile ? SAVE_URL : PROFILES_URL, { cache: "no-store" }),
     ]);
 
-    if (!svgResponse.ok || !profilesResponse.ok) {
+    if (!placesResponse.ok || !profilesResponse.ok) {
       throw new Error("Could not load the map or profile lists.");
     }
 
-    const svgText = await svgResponse.text();
+    places = await placesResponse.json();
     const fileProfiles = await profilesResponse.json();
-    const parsed = new DOMParser().parseFromString(svgText, "image/svg+xml");
-    const svg = parsed.documentElement;
+    places.features.forEach((feature) => {
+      const { code, name } = feature.properties;
+      namesByCode.set(code, name);
+      featuresByCode.set(code, feature);
+    });
+    namesByCode.set("US", "United States");
 
-    if (svg.querySelector("parsererror") || svg.nodeName.toLowerCase() !== "svg") {
-      throw new Error("The world map SVG could not be parsed.");
-    }
+    map = new maplibregl.Map({
+      container: "map",
+      style: MAP_STYLE,
+      center: [8, 18],
+      zoom: 1.35,
+      maxZoom: 20,
+      attributionControl: { compact: true },
+    });
+    map.addControl(new maplibregl.NavigationControl({ showCompass: false }), "bottom-left");
 
-    svg.removeAttribute("width");
-    svg.removeAttribute("height");
-    svg.setAttribute("preserveAspectRatio", "xMidYMid meet");
-    svg.setAttribute("role", "img");
-    svg.setAttribute("aria-label", "World map highlighting visited countries and states");
-    mapEl.replaceChildren(document.importNode(svg, true));
-    svgEl = mapEl.querySelector("svg");
+    await waitForMapLoad();
+    mapReady = true;
+    addPlaceLayers();
+    bindMapInteractions();
     resetWorldView();
 
-    bindMapInteractions();
-    bindPanZoom();
     applyProfileData(canSaveToFile ? fileProfiles : loadSavedProfiles() ?? fileProfiles);
 
     const savedView = localStorage.getItem(ACTIVE_PROFILE_KEY);
@@ -841,6 +996,7 @@ async function init() {
 
     renderProfileSwitchers();
     refreshViews();
+    await loadGeocaches();
   } catch (error) {
     summaryEl.textContent = error.message;
   }
@@ -852,6 +1008,12 @@ listToggleEl.addEventListener("click", () => {
 
 zoomUsEl.addEventListener("click", frameUs);
 zoomWorldEl.addEventListener("click", resetWorldView);
+cacheToggleEl.addEventListener("click", () => setCacheLayerVisible(!cacheLayerVisible));
+window.addEventListener("resize", () => {
+  if (map) {
+    map.resize();
+  }
+});
 editOpenEl.addEventListener("click", () => setEditMode(true));
 editDoneEl.addEventListener("click", () => setEditMode(false));
 document.addEventListener("keydown", (event) => {

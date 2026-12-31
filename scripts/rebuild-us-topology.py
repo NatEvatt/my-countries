@@ -14,7 +14,6 @@ from shapely.ops import unary_union
 
 ROOT = Path(__file__).resolve().parents[1]
 SVG_PATH = ROOT / "maps" / "world.svg"
-ROLLBACK_SVG = ROOT / "rollback" / "before-us-zoom" / "maps" / "world.svg"
 GEO_DIR = Path(os.environ["TEMP"]) / "countries-geo"
 SIMPLIFY_TOLERANCE = 0.22
 PRECISION = 0.01
@@ -163,9 +162,8 @@ def clean_coverage(geoms):
 
 def main() -> None:
     svg_text = SVG_PATH.read_text(encoding="utf-8")
-    rollback = ROLLBACK_SVG.read_text(encoding="utf-8")
     ax, bx, ay, by = projection_fit(svg_text)
-    dst_boxes = states_mod.svg_us_region_boxes(rollback)
+    dst_boxes = states_mod.svg_us_region_boxes(svg_text)
     built = load_states(ax, bx, ay, by, dst_boxes)
 
     lower = [(postal, name, geom) for postal, name, geom in built if postal not in {"AK", "HI"}]
