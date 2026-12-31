@@ -10,13 +10,11 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 import json
-import math
 import re
 import xml.etree.ElementTree as ET
 
 ROOT = Path(__file__).resolve().parent
 PROFILES_PATH = ROOT / "data" / "profiles.json"
-PROJECTION_PATH = ROOT / "data" / "map-projection.json"
 GEOCACHE_DIR = ROOT / "data" / "geocaches"
 HOST = "127.0.0.1"
 PORT = 8765
@@ -26,25 +24,6 @@ UK_NATION_CODES = ["ENG", "SCT", "WLS", "NIR"]
 GPX_NS = {
     "gpx": "http://www.topografix.com/GPX/1/0",
     "gs": "http://www.groundspeak.com/cache/1/0",
-}
-ROBINSON_X = [
-    1.0000, 0.9986, 0.9954, 0.9900, 0.9822, 0.9730, 0.9600, 0.9427, 0.9216,
-    0.8962, 0.8679, 0.8350, 0.7986, 0.7597, 0.7186, 0.6732, 0.6213, 0.5722, 0.5322,
-]
-ROBINSON_Y = [
-    0.0000, 0.0620, 0.1240, 0.1860, 0.2480, 0.3100, 0.3720, 0.4340, 0.4958,
-    0.5571, 0.6176, 0.6769, 0.7346, 0.7903, 0.8435, 0.8936, 0.9394, 0.9761, 1.0000,
-]
-US_STATES = {
-    "Alabama", "Alaska", "Arizona", "Arkansas", "California", "Colorado",
-    "Connecticut", "Delaware", "District of Columbia", "Florida", "Georgia",
-    "Hawaii", "Idaho", "Illinois", "Indiana", "Iowa", "Kansas", "Kentucky",
-    "Louisiana", "Maine", "Maryland", "Massachusetts", "Michigan", "Minnesota",
-    "Mississippi", "Missouri", "Montana", "Nebraska", "Nevada", "New Hampshire",
-    "New Jersey", "New Mexico", "New York", "North Carolina", "North Dakota",
-    "Ohio", "Oklahoma", "Oregon", "Pennsylvania", "Rhode Island", "South Carolina",
-    "South Dakota", "Tennessee", "Texas", "Utah", "Vermont", "Virginia",
-    "Washington", "West Virginia", "Wisconsin", "Wyoming",
 }
 
 
@@ -91,55 +70,6 @@ def write_profiles(profiles):
     temp_path.replace(PROFILES_PATH)
 
 
-def robinson(lon, lat, wrap=True):
-    lat = max(-90.0, min(90.0, lat))
-    if wrap:
-        lon = ((lon + 180.0) % 360.0) - 180.0
-    alat = abs(lat)
-    idx = min(int(alat // 5), 17)
-    t = (alat - idx * 5) / 5.0
-    xmul = ROBINSON_X[idx] + (ROBINSON_X[idx + 1] - ROBINSON_X[idx]) * t
-    ymul = ROBINSON_Y[idx] + (ROBINSON_Y[idx + 1] - ROBINSON_Y[idx]) * t
-    x = 0.8487 * xmul * math.radians(lon)
-    y = 1.3523 * ymul
-    if lat < 0:
-        y = -y
-    return x, y
-
-
-def align_to_box(x, y, src_box, dst_box):
-    sx0, sy0, sx1, sy1 = src_box
-    dx0, dy0, dx1, dy1 = dst_box
-    scale_x = (dx1 - dx0) / (sx1 - sx0)
-    scale_y = (dy1 - dy0) / (sy1 - sy0)
-    return (x - sx0) * scale_x + dx0, (y - sy0) * scale_y + dy0
-
-
-def us_region(country, state, lat, lon):
-    if state == "Alaska":
-        return "AK"
-    if state == "Hawaii":
-        return "HI"
-    if state in US_STATES or country == "United States":
-        if 18.0 <= lat <= 23.0 and -161.0 <= lon <= -154.0:
-            return "HI"
-        if lat >= 51.0 or lon <= -129.0 or lon >= 170.0:
-            return "AK"
-        return "L48"
-    return None
-
-
-def project_point(lat, lon, country, state, projection):
-    region = us_region(country, state, lat, lon)
-    rx, ry = robinson(lon, lat, wrap=region != "AK")
-    x = projection["ax"] * rx + projection["bx"]
-    y = projection["ay"] * ry + projection["by"]
-    if region:
-        boxes = projection["regions"][region]
-        x, y = align_to_box(x, y, boxes["src"], boxes["dst"])
-    return round(x, 2), round(y, 2)
-
-
 def gpx_text(node, path):
     found = node.find(path, GPX_NS)
     if found is None or found.text is None:
@@ -148,7 +78,6 @@ def gpx_text(node, path):
 
 
 def read_geocaches():
-    projection = json.loads(PROJECTION_PATH.read_text(encoding="utf-8"))
     caches = []
     seen = set()
     if not GEOCACHE_DIR.exists():
@@ -164,22 +93,15 @@ def read_geocaches():
             if not code or code in seen:
                 continue
             seen.add(code)
-            lat = float(wpt.attrib["lat"])
-            lon = float(wpt.attrib["lon"])
-            country = gpx_text(cache, "gs:country")
-            state = gpx_text(cache, "gs:state")
-            x, y = project_point(lat, lon, country, state, projection)
             caches.append(
                 {
                     "code": code,
                     "name": gpx_text(cache, "gs:name") or gpx_text(wpt, "gpx:urlname") or code,
                     "type": gpx_text(cache, "gs:type"),
-                    "country": country,
-                    "state": state,
-                    "lat": lat,
-                    "lon": lon,
-                    "x": x,
-                    "y": y,
+                    "country": gpx_text(cache, "gs:country"),
+                    "state": gpx_text(cache, "gs:state"),
+                    "lat": float(wpt.attrib["lat"]),
+                    "lon": float(wpt.attrib["lon"]),
                 }
             )
     return caches

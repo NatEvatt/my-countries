@@ -1,2 +1,4 @@
 data/geocaches/
 data/natural-earth/
+__pycache__/
+
