@@ -1,4 +1,5 @@
 const PLACES_URL = "maps/places.geojson";
+const CITIES_URL = "data/cities.json";
 const PROFILES_URL = "data/profiles.json";
 const SAVE_URL = "/api/profiles";
 const GEOCACHE_URL = "/api/geocaches";
@@ -49,14 +50,19 @@ const legendEl = document.getElementById("legend");
 const zoomUsEl = document.getElementById("zoom-us");
 const zoomWorldEl = document.getElementById("zoom-world");
 const cacheToggleEl = document.getElementById("cache-toggle");
-const filterButtons = [...document.querySelectorAll(".filter-button")];
+const filterButtons = [...document.querySelectorAll("#visit-filters .filter-button")];
+const categoryButtons = [...document.querySelectorAll("[data-category]")];
 
 const namesByCode = new Map();
 const featuresByCode = new Map();
+const citiesById = new Map();
 const profiles = Object.fromEntries(PROFILE_NAMES.map((name) => [name, new Set()]));
+const livedPlaces = Object.fromEntries(PROFILE_NAMES.map((name) => [name, []]));
+let cities = [];
 let activeProfile = "Dad";
 let combinedView = false;
 let activeFilter = "all";
+let editCategory = "visited";
 let canSaveToFile = false;
 let geocaches = [];
 let cacheLayerVisible = localStorage.getItem(CACHE_LAYER_KEY) !== "hidden";
@@ -86,6 +92,49 @@ function uniqueCodes(codes) {
 
 function visitedCodes() {
   return profiles[activeProfile];
+}
+
+function livedFor(name) {
+  return livedPlaces[name] || [];
+}
+
+function cityPlace(city) {
+  return {
+    id: String(city.id),
+    name: city.name,
+    region: city.region || "",
+    country: city.country || "",
+    code: city.code || "",
+    lat: Number(city.lat),
+    lon: Number(city.lon),
+  };
+}
+
+function cityLabel(city) {
+  return [city.name, city.region, city.country].filter(Boolean).join(", ");
+}
+
+function livedIds(name) {
+  return new Set(livedFor(name).map((city) => city.id));
+}
+
+function livedVisitors(cityId) {
+  return PROFILE_NAMES.filter((name) => livedIds(name).has(cityId));
+}
+
+function visibleLivedPlaces() {
+  if (!combinedView) {
+    return livedFor(activeProfile);
+  }
+  const byId = new Map();
+  PROFILE_NAMES.forEach((name) => {
+    livedFor(name).forEach((city) => {
+      if (!byId.has(city.id)) {
+        byId.set(city.id, city);
+      }
+    });
+  });
+  return [...byId.values()].sort((a, b) => a.name.localeCompare(b.name) || a.country.localeCompare(b.country));
 }
 
 function isStateCode(code) {
@@ -241,8 +290,21 @@ function setListVisible(visible) {
 
 function profilesPayload() {
   return Object.fromEntries(
-    PROFILE_NAMES.map((name) => [name, [...profiles[name]].sort()])
+    PROFILE_NAMES.map((name) => [
+      name,
+      {
+        visited: [...profiles[name]].sort(),
+        lived: livedFor(name),
+      },
+    ])
   );
+}
+
+function activeProfilePayload() {
+  return {
+    visited: [...visitedCodes()].sort(),
+    lived: livedFor(activeProfile),
+  };
 }
 
 function visitCounts(codes, missing = []) {
@@ -261,13 +323,20 @@ function countPhrase(count, singular, plural, combined) {
     : `${count} ${noun} visited`;
 }
 
-function visitCountText(codes, missing = [], combined = false) {
+function livedCountText(count, combined = false) {
+  const noun = count === 1 ? "city" : "cities";
+  return combined
+    ? `${count} ${noun} lived in by at least one person`
+    : `${count} ${noun} lived in`;
+}
+
+function visitCountText(codes, missing = [], combined = false, livedCount = 0) {
   const { countries, states } = visitCounts(codes, missing);
-  return `${countPhrase(countries, "country", "countries", combined)}\n${countPhrase(states, "state", "states", combined)}`;
+  return `${countPhrase(countries, "country", "countries", combined)}\n${countPhrase(states, "state", "states", combined)}\n${livedCountText(livedCount, combined)}`;
 }
 
 function saveStatusText() {
-  const counts = visitCountText([...visitedCodes()]);
+  const counts = visitCountText([...visitedCodes()], [], false, livedFor(activeProfile).length);
   return canSaveToFile
     ? `${counts}\nChanges are saved to data/profiles.json.`
     : `${counts}\nChanges are saved in this browser.`;
@@ -282,13 +351,12 @@ async function detectSaveApi() {
   }
 }
 
-async function saveVisited() {
-  const payload = [...visitedCodes()].sort();
+async function saveProfile() {
   if (canSaveToFile) {
     const response = await fetch(`${SAVE_URL}/${encodeURIComponent(activeProfile)}`, {
       method: "PUT",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
+      body: JSON.stringify(activeProfilePayload()),
     });
     if (!response.ok) {
       throw new Error("Could not save data/profiles.json.");
@@ -311,9 +379,37 @@ function loadSavedProfiles() {
   }
 }
 
+function normalizeLived(places) {
+  if (!Array.isArray(places)) {
+    return [];
+  }
+  const seen = new Set();
+  const normalized = [];
+  places.forEach((item) => {
+    const source = typeof item === "string" ? citiesById.get(item) : item;
+    if (!source || !source.id || !source.name) {
+      return;
+    }
+    const city = cityPlace(source);
+    if (!Number.isFinite(city.lat) || !Number.isFinite(city.lon) || seen.has(city.id)) {
+      return;
+    }
+    seen.add(city.id);
+    normalized.push(city);
+  });
+  return normalized.sort((a, b) => a.name.localeCompare(b.name) || a.country.localeCompare(b.country));
+}
+
 function applyProfileData(data) {
   PROFILE_NAMES.forEach((name) => {
-    profiles[name] = new Set(uniqueCodes(Array.isArray(data?.[name]) ? data[name] : []));
+    const entry = data?.[name];
+    if (Array.isArray(entry)) {
+      profiles[name] = new Set(uniqueCodes(entry));
+      livedPlaces[name] = [];
+      return;
+    }
+    profiles[name] = new Set(uniqueCodes(Array.isArray(entry?.visited) ? entry.visited : []));
+    livedPlaces[name] = normalizeLived(entry?.lived);
   });
 }
 
@@ -372,6 +468,9 @@ function renderLegend() {
     ? PROFILE_NAMES.map((name) => ({ label: name, color: PROFILE_COLORS[name] }))
     : [{ label: "Visited", color: PROFILE_COLORS[activeProfile] }];
   items.push({ label: "Not visited", color: LAND_COLOR });
+  if (visibleLivedPlaces().length > 0) {
+    items.push({ label: "Lived", color: combinedView ? "#1d2430" : PROFILE_COLORS[activeProfile] });
+  }
   if (geocaches.length > 0) {
     items.push({ label: `${geocaches.length} geocache finds`, color: "#1d2430" });
   }
@@ -405,6 +504,13 @@ function setView(name) {
   refreshViews();
 }
 
+function listSection(title) {
+  const item = document.createElement("li");
+  item.className = "list-section";
+  item.textContent = title;
+  return item;
+}
+
 function renderList() {
   const items = visibleVisitedCodes()
     .map((code) => ({
@@ -413,21 +519,65 @@ function renderList() {
       visitors: visitorsOf(code),
     }))
     .sort((a, b) => a.name.localeCompare(b.name));
+  const lived = visibleLivedPlaces();
+  const nodes = [];
 
-  listEl.replaceChildren(
-    ...items.map(({ code, name, visitors }) => {
+  if (lived.length > 0) {
+    nodes.push(listSection("Visited"));
+  }
+
+  items.forEach(({ code, name, visitors }) => {
+    const item = document.createElement("li");
+    const button = document.createElement("button");
+    button.type = "button";
+    button.dataset.code = code;
+    const nameEl = document.createElement("span");
+    nameEl.textContent = name;
+    const metaEl = document.createElement("span");
+    metaEl.className = "list-meta";
+    if (combinedView) {
+      const visitorsEl = document.createElement("span");
+      visitorsEl.className = "visitors";
+      visitors.forEach((visitor) => {
+        const dot = document.createElement("span");
+        dot.className = "visitor-dot";
+        dot.style.background = PROFILE_COLORS[visitor];
+        dot.title = visitor;
+        visitorsEl.append(dot);
+      });
+      metaEl.append(visitorsEl);
+    }
+    const codeEl = document.createElement("span");
+    codeEl.className = "code";
+    codeEl.textContent = code;
+    metaEl.append(codeEl);
+    button.append(nameEl, metaEl);
+    button.addEventListener("click", () => {
+      setActive(code);
+      setHovered(code, true);
+      framePlace(code);
+    });
+    button.addEventListener("mouseenter", () => setHovered(code, true));
+    button.addEventListener("mouseleave", () => setHovered(code, false));
+    item.append(button);
+    nodes.push(item);
+  });
+
+  if (lived.length > 0) {
+    nodes.push(listSection("Lived"));
+    lived.forEach((city) => {
       const item = document.createElement("li");
       const button = document.createElement("button");
       button.type = "button";
-      button.dataset.code = code;
+      button.dataset.cityId = city.id;
       const nameEl = document.createElement("span");
-      nameEl.textContent = name;
+      nameEl.textContent = city.name;
       const metaEl = document.createElement("span");
       metaEl.className = "list-meta";
       if (combinedView) {
         const visitorsEl = document.createElement("span");
         visitorsEl.className = "visitors";
-        visitors.forEach((visitor) => {
+        livedVisitors(city.id).forEach((visitor) => {
           const dot = document.createElement("span");
           dot.className = "visitor-dot";
           dot.style.background = PROFILE_COLORS[visitor];
@@ -438,20 +588,16 @@ function renderList() {
       }
       const codeEl = document.createElement("span");
       codeEl.className = "code";
-      codeEl.textContent = code;
+      codeEl.textContent = city.code || city.country;
       metaEl.append(codeEl);
       button.append(nameEl, metaEl);
-      button.addEventListener("click", () => {
-        setActive(code);
-        setHovered(code, true);
-        framePlace(code);
-      });
-      button.addEventListener("mouseenter", () => setHovered(code, true));
-      button.addEventListener("mouseleave", () => setHovered(code, false));
+      button.addEventListener("click", () => frameCity(city));
       item.append(button);
-      return item;
-    })
-  );
+      nodes.push(item);
+    });
+  }
+
+  listEl.replaceChildren(...nodes);
 }
 
 function paintedPlaces() {
@@ -500,15 +646,21 @@ function applyVisited() {
     }
   }
 
-  const prefix = visitCountText(visibleVisitedCodes(), missing, combinedView);
+  const prefix = visitCountText(
+    visibleVisitedCodes(),
+    missing,
+    combinedView,
+    visibleLivedPlaces().length
+  );
   summaryEl.textContent =
     missing.length === 0 ? prefix : `${prefix}\nNo map shape for: ${missing.join(", ")}`;
   editSummaryEl.textContent = saveStatusText();
   listHintEl.textContent = combinedView
     ? "Colors show who has been to each place. Shared visits blend those colors."
     : canSaveToFile
-      ? `Use Edit list to update ${activeProfile}'s visits in data/profiles.json.`
-      : `Use Edit list to update ${activeProfile}'s visits.`;
+      ? `Use Edit list to update ${activeProfile}'s visits and lived cities in data/profiles.json.`
+      : `Use Edit list to update ${activeProfile}'s visits and lived cities.`;
+  drawLivedPlaces();
   renderLegend();
 }
 
@@ -517,6 +669,15 @@ function matchesSearch(place, query) {
     return true;
   }
   return place.name.toLowerCase().includes(query) || place.code.toLowerCase().includes(query);
+}
+
+function cityMatchesSearch(city, query) {
+  if (!query) {
+    return false;
+  }
+  return [city.name, city.ascii, city.region, city.country, city.code]
+    .filter(Boolean)
+    .some((value) => value.toLowerCase().includes(query));
 }
 
 function matchesFilter(place) {
@@ -539,8 +700,7 @@ function togglePlace(code, checked) {
   }
 }
 
-function renderEditor() {
-  const query = searchEl.value.trim().toLowerCase();
+function renderVisitedEditor(query) {
   const visible = catalog().filter((place) => matchesSearch(place, query) && matchesFilter(place));
 
   editCountEl.textContent =
@@ -560,7 +720,7 @@ function renderEditor() {
         const previous = new Set(visitedCodes());
         togglePlace(place.code, checkbox.checked);
         try {
-          await saveVisited();
+          await saveProfile();
           applyVisited();
           renderList();
           renderEditor();
@@ -584,6 +744,98 @@ function renderEditor() {
   );
 }
 
+function toggleLived(city, checked) {
+  const current = livedFor(activeProfile).filter((place) => place.id !== city.id);
+  livedPlaces[activeProfile] = checked
+    ? normalizeLived([...current, cityPlace(city)])
+    : current;
+}
+
+function renderLivedEditor(query) {
+  const selected = livedIds(activeProfile);
+  const matches = query
+    ? cities.filter((city) => cityMatchesSearch(city, query)).slice(0, 80)
+    : livedFor(activeProfile);
+
+  if (!query) {
+    editCountEl.textContent =
+      matches.length === 0
+        ? "Search for a city to add a place you have lived."
+        : matches.length === 1
+          ? "1 lived city"
+          : `${matches.length} lived cities`;
+  } else {
+    editCountEl.textContent =
+      matches.length === 1 ? "1 city shown" : `${matches.length} cities shown`;
+  }
+
+  editListEl.replaceChildren(
+    ...matches.map((city) => {
+      const item = document.createElement("li");
+      const label = document.createElement("label");
+      const lived = selected.has(city.id);
+      label.classList.toggle("is-visited", lived);
+
+      const checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = lived;
+      checkbox.addEventListener("change", async () => {
+        const previous = livedFor(activeProfile).map((place) => ({ ...place }));
+        toggleLived(city, checkbox.checked);
+        try {
+          await saveProfile();
+          applyVisited();
+          renderList();
+          renderEditor();
+        } catch (error) {
+          livedPlaces[activeProfile] = previous;
+          refreshViews();
+          editSummaryEl.textContent = error.message;
+        }
+      });
+
+      const textEl = document.createElement("span");
+      const nameEl = document.createElement("span");
+      nameEl.textContent = city.name;
+      const metaEl = document.createElement("span");
+      metaEl.className = "place-meta";
+      metaEl.textContent = [city.region, city.country].filter(Boolean).join(", ");
+      textEl.append(nameEl, document.createElement("br"), metaEl);
+
+      const codeEl = document.createElement("span");
+      codeEl.className = "code";
+      codeEl.textContent = city.code || "";
+
+      label.append(checkbox, textEl, codeEl);
+      item.append(label);
+      return item;
+    })
+  );
+}
+
+function renderEditor() {
+  const query = searchEl.value.trim().toLowerCase();
+  if (editCategory === "lived") {
+    renderLivedEditor(query);
+    return;
+  }
+  renderVisitedEditor(query);
+}
+
+function setEditCategory(category) {
+  editCategory = category === "lived" ? "lived" : "visited";
+  document.body.classList.toggle("lived-edit", editCategory === "lived");
+  categoryButtons.forEach((button) => {
+    const active = button.dataset.category === editCategory;
+    button.classList.toggle("is-active", active);
+    button.setAttribute("aria-pressed", String(active));
+  });
+  searchEl.placeholder = editCategory === "lived" ? "City, region, or country" : "Name or code";
+  searchEl.value = "";
+  renderEditor();
+  searchEl.focus();
+}
+
 function setFilter(filter) {
   activeFilter = filter;
   filterButtons.forEach((button) => {
@@ -601,8 +853,7 @@ function setEditMode(enabled) {
   document.body.classList.toggle("edit-mode", enabled);
   editViewEl.hidden = !enabled;
   if (enabled) {
-    renderEditor();
-    searchEl.focus();
+    setEditCategory(editCategory);
   } else if (map) {
     map.resize();
   }
@@ -760,6 +1011,68 @@ function frameUs() {
   fitBounds(US_BOUNDS);
 }
 
+function frameCity(city) {
+  if (!map || !city) {
+    return;
+  }
+  map.flyTo({
+    center: [city.lon, city.lat],
+    zoom: 10,
+    duration: 700,
+  });
+}
+
+function livedColor(cityId) {
+  if (!combinedView) {
+    return PROFILE_COLORS[activeProfile];
+  }
+  const visitors = livedVisitors(cityId);
+  return visitors.length === 1 ? PROFILE_COLORS[visitors[0]] : "#1d2430";
+}
+
+function livedCollection() {
+  return {
+    type: "FeatureCollection",
+    features: visibleLivedPlaces().map((city) => ({
+      type: "Feature",
+      properties: {
+        id: city.id,
+        name: city.name,
+        label: cityLabel(city),
+        color: livedColor(city.id),
+        visitors: livedVisitors(city.id).join(", "),
+      },
+      geometry: {
+        type: "Point",
+        coordinates: [city.lon, city.lat],
+      },
+    })),
+  };
+}
+
+function drawLivedPlaces() {
+  if (!mapReady) {
+    return;
+  }
+  const data = livedCollection();
+  if (map.getSource("lived")) {
+    map.getSource("lived").setData(data);
+    return;
+  }
+  map.addSource("lived", { type: "geojson", data });
+  map.addLayer({
+    id: "lived",
+    type: "circle",
+    source: "lived",
+    paint: {
+      "circle-color": ["get", "color"],
+      "circle-stroke-color": "#fffaf2",
+      "circle-stroke-width": 1.6,
+      "circle-radius": ["interpolate", ["linear"], ["zoom"], 1, 5, 6, 6.5, 12, 8, 16, 9],
+    },
+  });
+}
+
 function framePlace(code) {
   if (code === "US") {
     frameUs();
@@ -888,6 +1201,18 @@ function addPlaceLayers() {
 
 function bindMapInteractions() {
   map.on("mousemove", (event) => {
+    const livedHits = map.getLayer("lived")
+      ? map.queryRenderedFeatures(event.point, { layers: ["lived"] })
+      : [];
+    if (livedHits.length > 0) {
+      const city = livedHits[0].properties;
+      setHovered(null, false);
+      mapEl.classList.add("is-place-hover");
+      const visitors = combinedView && city.visitors ? ` — ${city.visitors}` : "";
+      showTooltip(`${city.label}${visitors}`, event);
+      return;
+    }
+
     const cacheHits = cacheLayerVisible
       ? map.queryRenderedFeatures(event.point, { layers: map.getLayer("caches") ? ["caches"] : [] })
       : [];
@@ -919,6 +1244,17 @@ function bindMapInteractions() {
   });
 
   map.on("click", (event) => {
+    const livedHits = map.getLayer("lived")
+      ? map.queryRenderedFeatures(event.point, { layers: ["lived"] })
+      : [];
+    if (livedHits.length > 0) {
+      const city = citiesById.get(livedHits[0].properties.id) || livedHits[0].properties;
+      frameCity({
+        lat: Number(city.lat ?? livedHits[0].geometry.coordinates[1]),
+        lon: Number(city.lon ?? livedHits[0].geometry.coordinates[0]),
+      });
+      return;
+    }
     const cacheHits = cacheLayerVisible
       ? map.queryRenderedFeatures(event.point, { layers: map.getLayer("caches") ? ["caches"] : [] })
       : [];
@@ -951,23 +1287,28 @@ async function init() {
     }
 
     canSaveToFile = await detectSaveApi();
-    const [placesResponse, profilesResponse] = await Promise.all([
+    const [placesResponse, profilesResponse, citiesResponse] = await Promise.all([
       fetch(PLACES_URL, { cache: "no-store" }),
       fetch(canSaveToFile ? SAVE_URL : PROFILES_URL, { cache: "no-store" }),
+      fetch(CITIES_URL, { cache: "no-store" }),
     ]);
 
-    if (!placesResponse.ok || !profilesResponse.ok) {
-      throw new Error("Could not load the map or profile lists.");
+    if (!placesResponse.ok || !profilesResponse.ok || !citiesResponse.ok) {
+      throw new Error("Could not load the map, cities, or profile lists.");
     }
 
     places = await placesResponse.json();
     const fileProfiles = await profilesResponse.json();
+    cities = await citiesResponse.json();
     places.features.forEach((feature) => {
       const { code, name } = feature.properties;
       namesByCode.set(code, name);
       featuresByCode.set(code, feature);
     });
     namesByCode.set("US", "United States");
+    cities.forEach((city) => {
+      citiesById.set(String(city.id), city);
+    });
 
     map = new maplibregl.Map({
       container: "map",
@@ -997,6 +1338,7 @@ async function init() {
     renderProfileSwitchers();
     refreshViews();
     await loadGeocaches();
+    drawLivedPlaces();
   } catch (error) {
     summaryEl.textContent = error.message;
   }
@@ -1024,6 +1366,9 @@ document.addEventListener("keydown", (event) => {
 searchEl.addEventListener("input", renderEditor);
 filterButtons.forEach((button) => {
   button.addEventListener("click", () => setFilter(button.dataset.filter));
+});
+categoryButtons.forEach((button) => {
+  button.addEventListener("click", () => setEditCategory(button.dataset.category));
 });
 
 init();

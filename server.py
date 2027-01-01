@@ -44,8 +44,63 @@ def normalize_codes(codes):
     return sorted(normalized)
 
 
+def normalize_lived(places):
+    if places is None:
+        return []
+    if not isinstance(places, list):
+        raise ValueError("Lived places must be a JSON array")
+
+    normalized = []
+    seen = set()
+    for item in places:
+        if not isinstance(item, dict):
+            raise ValueError("Each lived place must be an object")
+        city_id = str(item.get("id") or "").strip()
+        name = str(item.get("name") or "").strip()
+        if not city_id or not name:
+            raise ValueError("Lived places need an id and name")
+        try:
+            lat = float(item["lat"])
+            lon = float(item["lon"])
+        except (KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"Lived place {name} needs latitude and longitude") from error
+        if not -90 <= lat <= 90 or not -180 <= lon <= 180:
+            raise ValueError(f"Lived place {name} has invalid coordinates")
+        if city_id in seen:
+            continue
+        seen.add(city_id)
+        normalized.append(
+            {
+                "id": city_id,
+                "name": name,
+                "region": str(item.get("region") or "").strip(),
+                "country": str(item.get("country") or "").strip(),
+                "code": str(item.get("code") or "").strip().upper(),
+                "lat": round(lat, 4),
+                "lon": round(lon, 4),
+            }
+        )
+    normalized.sort(key=lambda place: (place["name"].lower(), place["country"].lower(), place["id"]))
+    return normalized
+
+
+def empty_profile():
+    return {"visited": [], "lived": []}
+
+
 def empty_profiles():
-    return {name: [] for name in PROFILE_NAMES}
+    return {name: empty_profile() for name in PROFILE_NAMES}
+
+
+def normalize_profile(value):
+    if isinstance(value, list):
+        return {"visited": normalize_codes(value), "lived": []}
+    if isinstance(value, dict):
+        return {
+            "visited": normalize_codes(value.get("visited", [])),
+            "lived": normalize_lived(value.get("lived", [])),
+        }
+    raise ValueError("Each profile must be a visit list or an object with visited and lived places")
 
 
 def read_profiles():
@@ -58,7 +113,7 @@ def read_profiles():
 
     profiles = empty_profiles()
     for name in PROFILE_NAMES:
-        profiles[name] = normalize_codes(data.get(name, []))
+        profiles[name] = normalize_profile(data.get(name, []))
     return profiles
 
 
@@ -141,9 +196,9 @@ class Handler(SimpleHTTPRequestHandler):
         length = int(self.headers.get("Content-Length", "0"))
         raw = self.rfile.read(length)
         try:
-            codes = normalize_codes(json.loads(raw.decode("utf-8")))
+            payload = json.loads(raw.decode("utf-8"))
             profiles = read_profiles()
-            profiles[profile] = codes
+            profiles[profile] = normalize_profile(payload)
             write_profiles(profiles)
         except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as error:
             self.send_json(400, {"error": str(error)})

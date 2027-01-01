@@ -70,6 +70,15 @@
           <button class="chip-button" id="edit-done" type="button">Back to map</button>
         </header>
 
+        <div class="edit-category" role="tablist" aria-label="Edit category">
+          <button class="filter-button is-active" type="button" data-category="visited" aria-pressed="true">
+            Visited places
+          </button>
+          <button class="filter-button" type="button" data-category="lived" aria-pressed="false">
+            Places lived
+          </button>
+        </div>
+
         <div class="edit-toolbar">
           <label class="search-field">
             <span>Search</span>
@@ -81,7 +90,7 @@
             />
           </label>
 
-          <div class="filter-group" role="group" aria-label="Filter places">
+          <div class="filter-group" id="visit-filters" role="group" aria-label="Filter places">
             <button class="filter-button is-active" type="button" data-filter="all" aria-pressed="true">
               All
             </button>

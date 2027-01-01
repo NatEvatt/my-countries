@@ -348,12 +348,37 @@ body.list-hidden .list-panel {
   margin-bottom: 20px;
 }
 
+.edit-category {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 16px;
+}
+
 .edit-toolbar {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
   gap: 12px;
   align-items: end;
   margin-bottom: 12px;
+}
+
+body.lived-edit .edit-toolbar {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+body.lived-edit #visit-filters {
+  display: none;
+}
+
+.list-section {
+  margin: 14px 8px 4px;
+  padding: 0 4px;
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
 }
 
 .search-field {
@@ -412,6 +437,11 @@ body.list-hidden .list-panel {
   border-radius: 14px;
   background: rgba(255, 250, 242, 0.9);
   cursor: pointer;
+}
+
+.edit-list .place-meta {
+  color: var(--muted);
+  font-size: 0.8rem;
 }
 
 .edit-list label.is-visited {
